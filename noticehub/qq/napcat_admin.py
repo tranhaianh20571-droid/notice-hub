@@ -270,22 +270,20 @@ def find_roots() -> list[NapcatRoot]:
 
 def _find_roots_uncached() -> list[NapcatRoot]:
     bases: list[Path] = []
+    env_data = os.environ.get("NOTICEHUB_DATA_DIR", os.environ.get("QQ_DIGEST_DATA_DIR", ""))
+    env_napcat = os.environ.get("NOTICEHUB_NAPCAT_DIR", os.environ.get("QQ_DIGEST_NAPCAT_DIR", ""))
+    if env_napcat:
+        bases.append(Path(env_napcat))
+    if env_data:
+        bases.append(Path(env_data) / "napcat")
     for raw in (os.environ.get("APPDATA", ""), os.environ.get("LOCALAPPDATA", ""), os.environ.get("ProgramFiles", ""), os.environ.get("ProgramFiles(x86)", "")):
         if raw:
             bases.append(Path(raw))
-    env_data = os.environ.get("NOTICEHUB_DATA_DIR", os.environ.get("QQ_DIGEST_DATA_DIR", ""))
-    env_napcat = os.environ.get("NOTICEHUB_NAPCAT_DIR", os.environ.get("QQ_DIGEST_NAPCAT_DIR", ""))
-    if env_data:
-        bases.append(Path(env_data) / "napcat")
-    if env_napcat:
-        bases.append(Path(env_napcat))
     qq_exe = _registry_qq_exe()
     if qq_exe is not None:
-        bases.extend((qq_exe.parent, qq_exe.parent.parent))
-        try:
-            bases.extend(qq_exe.parent.glob("**/NapCat.*/versions/*/resources/app/napcat"))
-        except OSError:
-            pass
+        # QQ.exe 可能直接在 D:\；只查固定层级，不能从它的父目录递归扫整盘。
+        # NapCat*/versions/* 的版本化包仍由下面的候选检查处理。
+        bases.extend((qq_exe.parent, qq_exe.parent.parent, qq_exe.parent / "resources" / "shells"))
 
     config_roots: list[Path] = []
     seen: set[str] = set()

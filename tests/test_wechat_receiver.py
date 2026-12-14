@@ -484,6 +484,22 @@ class WalAndPageTests(unittest.TestCase):
 
 
 class ReaderLifecycleTests(unittest.TestCase):
+    def test_storage_probe_continues_after_protected_directory_error(self):
+        denied = Path("protected")
+        allowed = Path("available")
+        target = allowed / "db_storage"
+
+        def storage_in(base):
+            if base == allowed:
+                return target
+            raise OSError(1337, "invalid security identifier")
+
+        with mock.patch.object(wr, "_storage_in", side_effect=storage_in):
+            found, tried = wr._probe_storage([denied, allowed])
+        self.assertEqual(found, target)
+        self.assertIn(str(denied), tried)
+        self.assertIn(str(allowed), tried)
+
     def test_scan_once_missing_storage_returns_zero(self):
         with tempfile.TemporaryDirectory() as tmp:
             reader = wr.WeChatLocalReader({GROUP}, storage_dir=Path(tmp) / "gone")
@@ -515,6 +531,43 @@ class ReaderLifecycleTests(unittest.TestCase):
         self.assertEqual(count, 2)
         self.assertEqual([r["content"] for r in received], ["第一条", "第二条"])
         self.assertEqual(reader._since, 1700000001)
+
+    def test_scan_uses_existing_shard_paths_and_separate_database_keys(self):
+        messages = {
+            "message_0.db": build_message_db(GROUP, [(1, 1, 1, 1700000000, "第一库")]),
+            "message_1.db": build_message_db(GROUP, [(2, 1, 1, 1700000001, "第二库")]),
+        }
+        contact = build_contact_db([(GROUP, "真群名")])
+        keys = {"contact.db": b"c" * 32, "message_0.db": b"a" * 32,
+                "message_1.db": b"b" * 32}
+        received = []
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = make_storage(
+                tmp, message_dbs=[(name, b"x" * 4096) for name in messages],
+                contact_db=contact,
+            )
+
+            def resolve(storage_arg, key=None, logger=None, target_db=None, progress=None):
+                self.assertIsNone(key)
+                self.assertIsNotNone(target_db)
+                self.assertTrue(Path(target_db).is_file(), str(target_db))
+                return keys[Path(target_db).name]
+
+            def decrypt(path, wal=None, key=None, progress=None):
+                path = Path(path)
+                self.assertTrue(path.is_file())
+                self.assertEqual(key, keys[path.name])
+                return contact if path.name == "contact.db" else messages[path.name]
+
+            reader = wr.WeChatLocalReader({GROUP}, on_message=received.append, storage_dir=storage)
+            reader._since = 0
+            reader._key = b"obsolete" * 4
+            with mock.patch.object(wr, "resolve_key", side_effect=resolve), \
+                 mock.patch.object(wr, "decrypt_database", side_effect=decrypt):
+                self.assertEqual(reader.scan_once(), 2)
+                self.assertEqual(reader.scan_once(), 0)
+        self.assertEqual([r["content"] for r in received], ["第一库", "第二库"])
+        self.assertEqual({r["group_name"] for r in received}, {"真群名"})
 
     def test_scan_once_swallows_callback_error(self):
         def boom(_record):

@@ -877,6 +877,43 @@ class NapcatAdminTests(unittest.TestCase):
             self.assertIn(shell.resolve(), found)
             self.assertEqual(len(found), len(set(found)))
 
+    def test_find_roots_root_level_qq_uses_bounded_search_and_prioritizes_managed_roots(self):
+        """D:/QQ.exe 不能触发整盘递归；显式目录优先且普通版本化包仍能找到。"""
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            explicit = base / "explicit-shell"
+            managed = base / "data" / "napcat"
+            local = base / "local"
+            versioned = local / "NapCat.Shell" / "versions" / "1" / "resources" / "app" / "napcat"
+            for shell in (explicit, managed, versioned):
+                (shell / "config").mkdir(parents=True)
+                (shell / "config" / "napcat.json").write_text("{}", encoding="utf-8")
+                (shell / "NapCatWinBootMain.exe").write_bytes(b"boot")
+                (shell / "NapCatWinBootHook.dll").write_bytes(b"hook")
+            qq = Path("D:/QQ.exe")
+            glob = Path.glob
+            glob_calls = []
+
+            def bounded_glob(path, pattern):
+                glob_calls.append((path, pattern))
+                self.assertNotIn("**", pattern, "目录发现不得递归搜索，包括 D 盘根目录")
+                # 不访问真机 D 盘；只在本用例的临时目录内枚举。
+                return glob(path, pattern) if path.is_relative_to(base) else iter(())
+
+            env = {
+                "NOTICEHUB_NAPCAT_DIR": str(explicit),
+                "NOTICEHUB_DATA_DIR": str(base / "data"),
+                "LOCALAPPDATA": str(local),
+            }
+            with patch.dict(os.environ, env, clear=True), \
+                 patch.object(na, "_registry_qq_exe", return_value=qq), \
+                 patch.object(na, "_ports", return_value=set()), \
+                 patch.object(Path, "glob", bounded_glob):
+                roots = na.find_roots()
+            self.assertEqual([root.root.resolve() for root in roots],
+                             [explicit.resolve(), managed.resolve(), versioned.resolve()])
+            self.assertFalse(any(path == qq.parent and "**" in pattern for path, pattern in glob_calls))
+
     def test_find_roots_searches_nested_shell_only_below_registered_qq(self):
         with tempfile.TemporaryDirectory() as td:
             qq_root = Path(td) / "qq-install"

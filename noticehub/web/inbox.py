@@ -116,15 +116,13 @@ def classify_messages(settings, store, *, since=None, until=None, groups=None, l
         if progress: progress(len(batch),len(rows))
     return {"ok":True,"classified":sum(counts.values()),"counts":counts,"method":_method(),"error":"","llm_error":llm_error}
 
-def promote(settings, store, msg_id, *, title=None, due=None):
-    # 收件箱默认把纯占位符噪声藏起来，但「把这条转成待办」是用户明确点的，
-    # 所以这里要连噪声一起找，否则会莫名其妙报「消息不存在或未分类」。
-    items=store.inbox_items(limit=100000,q=None,include_noise=True); row=next((x for x in items if x["msg_id"]==str(msg_id)),None)
-    if not row: return {"ok":False,"task_id":None,"error":"消息不存在或未分类"}
-    existing=store.inbox_items(limit=1000,include_noise=True); old=next((x for x in existing if x["msg_id"]==str(msg_id) and x.get("task_id")),None)
-    if old: return {"ok":True,"task_id":old["task_id"],"error":""}
-    # ponytail: 与 service._sync_tasks 保持同一 task_key（裸 msg_id），否则同一条消息
-    # 先被自动建任务、再 promote 会生成第二条任务。
-    task_id=store.upsert_task(task_key=str(msg_id),summary=title or row["content"],deadline=due or "",groups=[row["group_name"]],sender=row["sender_name"],evidence=row["content"],source="inbox")
-    store.save_mark(msg_id,row["verdict"],row["reason"],row["method"],task_id)
-    return {"ok":bool(task_id),"task_id":task_id,"error":"" if task_id else "任务创建失败"}
+def promote(settings, store, msg_id, *, title=None, due=None, request_id=""):
+    row = store.inbox_item(str(msg_id))
+    if not row:
+        return {"ok": False, "task_id": None, "error": "消息不存在或未分类"}
+    task_id = store.upsert_task(
+        task_key=str(msg_id), source_ids=[str(msg_id)], promote_message=True, request_id=request_id,
+        summary=title or row['content'], deadline=due or '', groups=[row['group_name']],
+        sender=row['sender_name'], evidence=row['content'], source='inbox',
+    )
+    return {"ok": bool(task_id), "task_id": task_id or None, "error": "" if task_id else "任务创建失败或已删除"}

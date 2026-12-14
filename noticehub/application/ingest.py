@@ -20,7 +20,7 @@ def accept_message(
     logger = service.logger
     msg_id = event.msg_id
     if not msg_id:
-        logger.warning("忽略没有 msg_id 的消息：%s", str(record)[:200])
+        logger.warning("忽略没有 msg_id 的消息")
         return False
     group_id = event.group_id
     source = event.source
@@ -54,13 +54,17 @@ def accept_message(
         logger.exception("消息入库失败：%s", msg_id)
         return False
     if inserted:
-        logger.info(
-            "收到消息 group=%s sender=%s id=%s text=%s",
-            group_name,
-            record.get("sender_name") or record.get("sender_id") or "?",
-            msg_id,
-            str(record.get("content") or "")[:60].replace("\n", " "),
-        )
+        if record.get('source_media') or record.get('source_blocks'):
+            try:
+                from noticehub.application.source_media import SourceMediaCache
+                cache = SourceMediaCache(settings.data_dir)
+                slots = store.capture_source_media(cache, msg_id, record)
+                if slots and record.get('source_media'):
+                    from noticehub.application.source_media_fetch import schedule_source_media
+                    schedule_source_media(cache, record, slots=slots)
+            except Exception as exc:
+                logger.warning('来源媒体暂存失败，仍按正文处理：%s (%s)', msg_id, type(exc).__name__)
+        logger.info('收到消息 group=%s id=%s', group_id, msg_id)
         apply_rules(
             record,
             msg_id,
@@ -119,6 +123,8 @@ def apply_rules(
         try:
             store.upsert_task(
                 task_key=f"rule:{hit.get('rule_id')}:{msg_id}",
+                source_ids=[msg_id],
+                source_item_id=f"rule:{hit.get('rule_id')}",
                 summary=summary[:200],
                 category=category,
                 importance=importance,

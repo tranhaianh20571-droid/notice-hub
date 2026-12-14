@@ -192,6 +192,15 @@ class OneBotReceiver:
             self.logger.info("忽略白名单外的群：%s", event.group_id)
             return 204, {"ok": True, "ignored": True}
         record = onebot_record(event)
+        from noticehub.receivers.media_intake import onebot_media
+        from noticehub.application.source_blocks import onebot_source_blocks
+        media = onebot_media(payload)
+        if payload.get('message_id'):
+            blocks = onebot_source_blocks(payload.get('message'))
+            if blocks:
+                record['source_blocks'] = blocks
+        if media:
+            record['source_media'] = media
         inserted = bool(self.on_message(record))
         self.accepted += int(inserted)
         return 200, {

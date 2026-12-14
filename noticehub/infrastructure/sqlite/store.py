@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import secrets
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
@@ -18,7 +19,7 @@ from noticehub.platform.timeutil import iso, now_local, parse_iso
 
 LOGGER = logging.getLogger("noticehub.infrastructure.sqlite.store")
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 TASK_STATUSES = frozenset({"candidate", "open", "done", "dismissed", "expired"})
 
@@ -152,6 +153,34 @@ CREATE TABLE IF NOT EXISTS inbox_marks (
     task_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_inbox_verdict ON inbox_marks(verdict, classified_at);
+CREATE INDEX IF NOT EXISTS idx_inbox_task ON inbox_marks(task_id);
+
+CREATE TABLE IF NOT EXISTS task_sources (
+    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    msg_id TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    media INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY(task_id, msg_id, item_id)
+);
+CREATE INDEX IF NOT EXISTS idx_task_sources_item ON task_sources(msg_id,item_id);
+CREATE TABLE IF NOT EXISTS suppressed_task_items (
+    msg_id TEXT NOT NULL, item_id TEXT NOT NULL, PRIMARY KEY(msg_id,item_id)
+);
+CREATE TABLE IF NOT EXISTS deleted_source_tasks (
+    task_id INTEGER PRIMARY KEY, source_ids TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS deleted_task_sources (
+    msg_id TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS source_cleanup (
+    task_id INTEGER NOT NULL, msg_id TEXT NOT NULL, PRIMARY KEY(task_id,msg_id)
+);
+CREATE TABLE IF NOT EXISTS inbox_promotion_requests (
+    msg_id TEXT NOT NULL, request_id TEXT NOT NULL, task_id INTEGER NOT NULL, PRIMARY KEY(msg_id,request_id)
+);
+CREATE TABLE IF NOT EXISTS first_split_digest (
+    msg_id TEXT PRIMARY KEY, digest_id INTEGER NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS group_names (
     group_id TEXT PRIMARY KEY,
@@ -421,6 +450,42 @@ class Store:
             connection.executescript(SCHEMA)
             self._add_columns(connection, "messages", MESSAGE_COLUMN_MIGRATIONS)
             self._add_columns(connection, "tasks", TASK_COLUMN_MIGRATIONS)
+            if not connection.execute("SELECT 1 FROM meta WHERE key='task_sources_v1'").fetchone():
+                # Migration uses only recorded relationships. No content, timestamps or group-name matches.
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute(
+                    "INSERT OR IGNORE INTO task_sources(task_id,msg_id,item_id)"
+                    " SELECT t.id,m.msg_id,'message' FROM tasks t JOIN messages m ON m.msg_id=t.task_key"
+                    " WHERE t.source NOT IN ('manual','rule') AND t.task_key NOT LIKE 'manual:%'"
+                )
+                for task in connection.execute(
+                    "SELECT id,task_key FROM tasks WHERE source='rule' AND task_key LIKE 'rule:%'"
+                ):
+                    # rule and message IDs may both contain colons. Ambiguous splits prove nothing.
+                    key = task['task_key'][5:]
+                    matches = [(key[:i], key[i+1:]) for i,c in enumerate(key) if c == ':' and i
+                               and connection.execute('SELECT 1 FROM messages WHERE msg_id=?', (key[i+1:],)).fetchone()]
+                    if len(matches) == 1:
+                        rule, msg = matches[0]
+                        connection.execute("INSERT OR IGNORE INTO task_sources(task_id,msg_id,item_id) VALUES(?,?,?)",
+                                           (task['id'], msg, 'rule:' + rule))
+                for task in connection.execute(
+                    "SELECT t.id,t.task_key,d.payload FROM tasks t JOIN digests d ON d.id=t.digest_id"
+                    " WHERE t.source NOT IN ('manual','rule') AND t.task_key NOT LIKE 'manual:%'"
+                ):
+                    entries = [e for e in _digest_payload_items(task['payload']) if isinstance(e, dict)
+                               and e.get('msg_id') == task['task_key']]
+                    if entries:
+                        if len(entries) > 1:
+                            connection.execute('DELETE FROM task_sources WHERE task_id=?', (task['id'],))
+                        connection.execute("INSERT OR IGNORE INTO task_sources(task_id,msg_id,item_id) VALUES(?,?,?)",
+                                           (task['id'], task['task_key'], 'message' if len(entries) == 1 else ''))
+                connection.execute(
+                    "INSERT OR IGNORE INTO task_sources(task_id,msg_id,item_id)"
+                    " SELECT t.id,k.msg_id,CASE WHEN t.task_key IN (k.msg_id,'inbox:'||k.msg_id) THEN 'message' ELSE '' END"
+                    " FROM inbox_marks k JOIN tasks t ON t.id=k.task_id WHERE k.msg_id<>''"
+                )
+                connection.execute("INSERT OR IGNORE INTO meta(key,value) VALUES('task_sources_v1','1')")
             connection.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)
             if recovered:
                 connection.execute(
@@ -614,6 +679,25 @@ class Store:
         items = list(payload) if isinstance(payload, (list, tuple)) else []
         created = iso(now_local())
         with self._connect() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            new_splits = []
+            if kind not in {'morning', 'evening', 'silent'}:
+                grouped = {}
+                for entry in items:
+                    if isinstance(entry, dict) and entry.get('msg_id'):
+                        grouped.setdefault(entry['msg_id'], []).append(entry)
+                for msg_id, entries in grouped.items():
+                    if len(entries) < 2 or all(e.get('source_item_id') for e in entries):
+                        continue
+                    previous = connection.execute('SELECT d.payload FROM first_split_digest f JOIN digests d'
+                                                  ' ON d.id=f.digest_id WHERE f.msg_id=?', (msg_id,)).fetchone()
+                    if previous:
+                        # Reuse whole items, not a positional pairing with a fresh extraction.
+                        stable = [e for e in _digest_payload_items(previous[0]) if isinstance(e, dict) and e.get('msg_id') == msg_id]
+                    else:
+                        stable = [dict(e, source_item_id=e.get('source_item_id') or 'split:' + secrets.token_hex(16)) for e in entries]
+                        new_splits.append(msg_id)
+                    items = [e for e in items if not isinstance(e, dict) or e.get('msg_id') != msg_id] + stable
             cursor = connection.execute(
                 "INSERT INTO digests"
                 " (kind, window_start, window_end, item_count, message_count, llm_used,"
@@ -632,6 +716,7 @@ class Store:
                 ),
             )
             digest_id = int(cursor.lastrowid or 0)
+            connection.executemany('INSERT INTO first_split_digest VALUES(?,?)', [(msg, digest_id) for msg in new_splits])
         self._append_audit(
             self.digests_audit,
             {
@@ -898,19 +983,30 @@ class Store:
         task_id: Any = None,
     ) -> None:
         with self._connect() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            linked = connection.execute('SELECT id,task_key FROM tasks WHERE id=?', (task_id,)).fetchone() if task_id else None
             connection.execute(
-                "INSERT OR REPLACE INTO inbox_marks"
-                " (msg_id, verdict, reason, method, classified_at, task_id)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO inbox_marks (msg_id, verdict, reason, method, classified_at, task_id)"
+                " VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(msg_id) DO UPDATE SET verdict=excluded.verdict,"
+                " reason=excluded.reason,method=excluded.method,classified_at=excluded.classified_at,"
+                " task_id=COALESCE(excluded.task_id,(SELECT id FROM tasks WHERE id=inbox_marks.task_id))",
                 (
                     str(msg_id or ""),
                     str(verdict or ""),
                     str(reason or ""),
                     str(method or ""),
                     iso(now_local()),
-                    None if task_id is None else _as_int(task_id),
+                    linked[0] if linked else None,
                 ),
             )
+            if linked and not connection.execute('SELECT 1 FROM task_sources WHERE task_id=? AND msg_id=?', (linked[0], msg_id)).fetchone():
+                connection.execute('INSERT INTO task_sources(task_id,msg_id,item_id) VALUES(?,?,?)',
+                                   (linked[0], msg_id, 'message' if linked[1] in (msg_id, 'inbox:' + msg_id) else ''))
+
+    def inbox_item(self, msg_id: str) -> dict | None:
+        with self._connect() as connection:
+            row = connection.execute('SELECT m.* FROM messages m JOIN inbox_marks k USING(msg_id) WHERE msg_id=?', (msg_id,)).fetchone()
+            return dict(row) if row else None
 
     def unmarked_messages(
         self,
@@ -1054,6 +1150,10 @@ class Store:
         confidence: float = 0.0,
         source: str = "",
         classification_reason: str = "",
+        source_ids: Sequence[str] = (),
+        source_item_id: str = "message",
+        promote_message: bool = False,
+        request_id: str = "",
     ) -> int:
         key = str(task_key or "").strip()
         if not key:
@@ -1063,7 +1163,58 @@ class Store:
             state = "open"
         stamp = iso(now_local())
         score = _as_float(confidence)
+        ids = _clean_sequence(source_ids, unique=True)
+        item_id = source_item_id
+        retain_media = True
         with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if promote_message:
+                msg = ids[0]
+                mark = connection.execute(
+                    "SELECT k.task_id FROM inbox_marks k JOIN messages m USING(msg_id) WHERE k.msg_id=?", (msg,)
+                ).fetchone()
+                if mark is None:
+                    return 0
+                if request_id:
+                    receipt = connection.execute(
+                        "SELECT task_id FROM inbox_promotion_requests WHERE msg_id=? AND request_id=?", (msg, request_id)
+                    ).fetchone()
+                    if receipt:
+                        return receipt[0] if connection.execute("SELECT 1 FROM tasks WHERE id=?", (receipt[0],)).fetchone() else 0
+                existing = connection.execute("SELECT id FROM tasks WHERE id=?", (mark[0],)).fetchone()
+                # Only the original single-message task is interchangeable with first promotion.
+                # After deletion a manual task is text-only, even if another item still owns media.
+                recreated = connection.execute("SELECT 1 FROM deleted_task_sources WHERE msg_id=?", (msg,)).fetchone()
+                if not existing and not recreated:
+                    existing = connection.execute("SELECT id FROM tasks WHERE task_key=?", (msg,)).fetchone()
+                if existing:
+                    self._mark_promoted(connection, msg, existing[0], request_id)
+                    return existing[0]
+                retain_media = not recreated
+                has_items = connection.execute('SELECT 1 FROM task_sources WHERE msg_id=?', (msg,)).fetchone()
+                if recreated or has_items:
+                    key = 'manual:inbox:' + secrets.token_hex(16)
+                    item_id = key
+            elif not ids and source != 'manual' and not key.startswith('manual:'):
+                if connection.execute('SELECT 1 FROM messages WHERE msg_id=?', (key,)).fetchone():
+                    ids = [key]
+            if ids and not promote_message:
+                live = [msg for msg in ids if not connection.execute(
+                    'SELECT 1 FROM suppressed_task_items WHERE msg_id=? AND item_id=?', (msg, item_id)
+                ).fetchone()]
+                if not live:
+                    return 0
+                if key == ids[0] and key not in live:
+                    key = live[0]
+                ids = live
+                for msg in ids:
+                    existing = connection.execute(
+                        'SELECT t.task_key FROM task_sources s JOIN tasks t ON t.id=s.task_id'
+                        ' WHERE s.msg_id=? AND s.item_id=? ORDER BY t.id LIMIT 1', (msg, item_id)
+                    ).fetchone()
+                    if existing:
+                        key = existing[0]
+                        break
             connection.execute(
                 _UPSERT_TASK,
                 (
@@ -1093,6 +1244,18 @@ class Store:
             if row is None:
                 return 0
             task_id = _as_int(row["id"])
+            connection.executemany(
+                'INSERT OR IGNORE INTO task_sources(task_id,msg_id,item_id,media) VALUES(?,?,?,?)',
+                [(task_id, msg, item_id, int(retain_media)) for msg in ids],
+            )
+            if promote_message:
+                self._mark_promoted(connection, ids[0], task_id, request_id)
+            if ids and retain_media:
+                try:
+                    from noticehub.application.source_media import SourceMediaCache
+                    SourceMediaCache(self.path.parent).retain(ids)
+                except Exception:
+                    LOGGER.warning('来源媒体保留失败，待办正文已保留', exc_info=True)
             created = connection.execute(
                 "SELECT 1 FROM task_events WHERE task_id = ? AND event = 'created' LIMIT 1",
                 (task_id,),
@@ -1115,6 +1278,84 @@ class Store:
                         stamp,
                     )
         return task_id
+
+    @staticmethod
+    def _mark_promoted(connection, msg_id, task_id, request_id):
+        connection.execute('UPDATE inbox_marks SET task_id=? WHERE msg_id=?', (task_id, msg_id))
+        if request_id:
+            connection.execute('INSERT INTO inbox_promotion_requests VALUES(?,?,?)', (msg_id, request_id, task_id))
+
+    def task_source_ids(self, task_id: int) -> list[str]:
+        with self._connect() as connection:
+            return [row[0] for row in connection.execute(
+                'SELECT DISTINCT msg_id FROM task_sources WHERE task_id=? ORDER BY msg_id', (task_id,)
+            )]
+
+    def task_media_source_ids(self, task_id: int) -> list[str]:
+        with self._connect() as connection:
+            return [row[0] for row in connection.execute(
+                'SELECT DISTINCT msg_id FROM task_sources WHERE task_id=? AND media=1 ORDER BY msg_id', (task_id,)
+            )]
+
+    def task_source_identity_reliable(self, task_id: int) -> bool:
+        with self._connect() as connection:
+            return bool(connection.execute(
+                "SELECT 1 FROM task_sources WHERE task_id=? GROUP BY task_id HAVING MIN(item_id)<>''", (task_id,)
+            ).fetchone())
+
+    def delete_source_task(self, task_id: int) -> dict:
+        with self._connect() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            return self._delete_source_task(connection, task_id)
+
+    @staticmethod
+    def _delete_source_task(connection, task_id):
+        receipt = connection.execute('SELECT source_ids FROM deleted_source_tasks WHERE task_id=?', (task_id,)).fetchone()
+        if receipt:
+            pending = connection.execute('SELECT 1 FROM source_cleanup WHERE task_id=?', (task_id,)).fetchone()
+            return dict(ok=True, deleted=True, already_deleted=True, source_ids=_json_list(receipt[0]), cleanup_pending=bool(pending))
+        if not connection.execute('SELECT 1 FROM tasks WHERE id=?', (task_id,)).fetchone():
+            return dict(ok=False, deleted=False, source_ids=[], cleanup_pending=False, error='待办不存在')
+        ids = [r[0] for r in connection.execute('SELECT DISTINCT msg_id FROM task_sources WHERE task_id=? ORDER BY msg_id', (task_id,))]
+        connection.executemany('INSERT OR IGNORE INTO deleted_task_sources VALUES(?)', [(msg,) for msg in ids])
+        connection.execute("INSERT OR IGNORE INTO suppressed_task_items SELECT msg_id,item_id FROM task_sources WHERE task_id=? AND item_id<>''", (task_id,))
+        pending = connection.execute('INSERT INTO source_cleanup SELECT DISTINCT task_id,msg_id FROM task_sources WHERE task_id=? AND media=1', (task_id,)).rowcount
+        connection.execute('INSERT INTO deleted_source_tasks VALUES(?,?)', (task_id, _json_text(ids)))
+        connection.execute('UPDATE inbox_marks SET task_id=NULL WHERE task_id=?', (task_id,))
+        connection.execute('UPDATE tasks SET duplicate_of=0 WHERE duplicate_of=?', (task_id,))
+        connection.execute('DELETE FROM task_events WHERE task_id=?', (task_id,))
+        connection.execute('DELETE FROM tasks WHERE id=?', (task_id,))
+        return dict(ok=True, deleted=True, already_deleted=False, source_ids=ids, cleanup_pending=bool(pending))
+
+    def capture_source_media(self, cache, msg_id, record):
+        # A scheduler may already have created (or deleted) a task since insert_message.
+        with self._connect() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            referenced = connection.execute('SELECT 1 FROM task_sources WHERE msg_id=? AND media=1', (msg_id,)).fetchone()
+            if not referenced and connection.execute('SELECT 1 FROM deleted_task_sources WHERE msg_id=?', (msg_id,)).fetchone():
+                return []
+            slots = cache.capture_record(record)
+            if referenced:
+                cache.retain([msg_id])
+            return slots
+
+    def run_source_media_cleanup(self, cache, task_id=None) -> bool:
+        """返回是否仍需重试；只在确认没有其他任务使用时交给缓存处理。"""
+        with self._connect() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            where, args = (' WHERE task_id=?', (task_id,)) if task_id is not None else ('', ())
+            rows = connection.execute('SELECT task_id,msg_id FROM source_cleanup' + where + ' LIMIT 128', args).fetchall()
+            unowned = sorted({r[1] for r in rows if not connection.execute(
+                'SELECT 1 FROM task_sources WHERE msg_id=? AND media=1', (r[1],)
+            ).fetchone()})
+            try:
+                if unowned:
+                    cache.release_if_unreferenced(unowned)
+            except Exception:
+                LOGGER.warning('待办已删除，部分媒体清理待重试', exc_info=True)
+                return True
+            connection.executemany('DELETE FROM source_cleanup WHERE task_id=? AND msg_id=?', rows)
+            return bool(connection.execute('SELECT 1 FROM source_cleanup' + where + ' LIMIT 1', args).fetchone())
 
     @staticmethod
     def _add_event(
@@ -1152,7 +1393,7 @@ class Store:
         data["digest_id"] = _as_int(data.get("digest_id"))
         data["confidence"] = _as_float(data.get("confidence"))
         data["candidate_detail"] = self._candidate_detail(connection, task_id)
-        data["source_text"] = self._task_source_text(connection, key)
+        data["source_text"] = self._task_source_text(connection, key, task_id)
         data["duplicate_summary"] = self._duplicate_summary(connection, data["duplicate_of"])
         return data
 
@@ -1166,11 +1407,10 @@ class Store:
         return str(row["detail"] or "") if row is not None else ""
 
     @staticmethod
-    def _task_source_text(connection: sqlite3.Connection, task_key: str) -> str | None:
-        if not task_key:
-            return None
+    def _task_source_text(connection: sqlite3.Connection, task_key: str, task_id: int) -> str | None:
         row = connection.execute(
-            "SELECT source_text, content FROM messages WHERE msg_id = ? LIMIT 1", (task_key,)
+            'SELECT m.source_text,m.content FROM task_sources s JOIN messages m USING(msg_id)'
+            ' WHERE s.task_id=? ORDER BY (m.msg_id=?) DESC,m.msg_id LIMIT 1', (task_id, task_key)
         ).fetchone()
         if row is None:
             return None
@@ -1350,9 +1590,7 @@ class Store:
                 manual = str(row["task_key"] or "").startswith("manual:")
                 if not (finished or (state == "open" and manual)):
                     return False
-                connection.execute("DELETE FROM task_events WHERE task_id = ?", (key,))
-                connection.execute("DELETE FROM tasks WHERE id = ?", (key,))
-                return True
+                return self._delete_source_task(connection, key)['deleted']
             if name == "confirm":
                 if state not in {"candidate", "open"}:
                     return False
@@ -1623,6 +1861,9 @@ class Store:
     def clear_tasks(self) -> int:
         """清空全部待办，返回实际删掉的任务行数（来自 DELETE 的 rowcount）。"""
         with self._connect() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            connection.execute('INSERT OR IGNORE INTO source_cleanup SELECT task_id,msg_id FROM task_sources WHERE media=1')
+            connection.execute('UPDATE inbox_marks SET task_id=NULL WHERE task_id IS NOT NULL')
             connection.execute("DELETE FROM task_events")
             removed = connection.execute("DELETE FROM tasks").rowcount
         return max(_as_int(removed), 0)
@@ -1631,20 +1872,11 @@ class Store:
         """只删已完成/已忽略/已过期的待办，返回实际删掉的任务行数。"""
         marks = ", ".join("?" for _ in _FINISHED_STATUSES)
         with self._connect() as connection:
+            connection.execute('BEGIN IMMEDIATE')
             rows = connection.execute(
                 "SELECT id FROM tasks WHERE status IN (%s)" % marks, list(_FINISHED_STATUSES)
             ).fetchall()
-            ids = [_as_int(row["id"]) for row in rows]
-            if not ids:
-                return 0
-            placeholders = ", ".join("?" for _ in ids)
-            connection.execute(
-                "DELETE FROM task_events WHERE task_id IN (%s)" % placeholders, ids
-            )
-            removed = connection.execute(
-                "DELETE FROM tasks WHERE id IN (%s)" % placeholders, ids
-            ).rowcount
-        return max(_as_int(removed), 0)
+            return sum(self._delete_source_task(connection, row[0])['deleted'] for row in rows)
 
     # -------------------------------------------------------- 群名
 

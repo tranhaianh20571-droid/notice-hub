@@ -411,6 +411,119 @@ class StoreTest(TestCase):
         self.assertFalse(reopened.get_task(task_id)["pinned"])
 
     # ------------------------------------------------------------- 待办
+    def test_source_delete_is_atomic_and_retryable_in_all_states(self):
+        for state in sorted(store_module.TASK_STATUSES):
+            with self.subTest(state=state):
+                task = self.store.upsert_task(task_key=state, summary='一样的标题', status=state, source_ids=[state])
+                result = self.store.delete_source_task(task)
+                self.assertTrue(result['deleted'])
+                self.assertIsNone(self.store.get_task(task))
+                self.assertTrue(self.store.delete_source_task(task)['already_deleted'])
+                self.assertEqual([state], result['source_ids'])
+                self.assertEqual([], self.store.task_source_ids(task))
+                self.assertEqual(0, self.store.upsert_task(task_key=state, summary='新摘要', source_ids=[state]))
+        self.assertFalse(self.store.delete_source_task(999999)['ok'])
+        manual = self.store.upsert_task(task_key='manual:x', summary='一样的标题', source='manual')
+        self.assertFalse(self.store.task_source_identity_reliable(manual))
+        self.assertEqual([], self.store.delete_source_task(manual)['source_ids'])
+
+    def test_source_delete_failure_rolls_back_marks_and_suppression(self):
+        self.insert_msg('m')
+        task = self.store.upsert_task(task_key='m', summary='通知')
+        self.store.save_mark('m', 'notice', task_id=task)
+        with self.store._connect() as db:
+            db.execute("CREATE TRIGGER fail_delete BEFORE DELETE ON tasks BEGIN SELECT RAISE(ABORT,'injected'); END;")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.delete_source_task(task)
+        self.assertEqual(task, self.store.inbox_items()[0]['task_id'])
+        self.assertEqual(task, self.store.upsert_task(task_key='m', summary='原事项重试'))
+        self.assertEqual(['m'], self.store.task_source_ids(task))
+        self.assertFalse(self.store.run_source_media_cleanup(mock.Mock()))
+
+    def test_split_manifest_and_late_replay_after_manual_promotion(self):
+        from noticehub.web.inbox import promote
+        self.insert_msg('m', '交表和缴费')
+        self.store.save_mark('m', 'notice')
+        payload = [dict(msg_id='m', summary=name) for name in ('交表', '缴费')]
+        first = self.insert_digest_record(payload=payload)
+        again = self.insert_digest_record(payload=list(reversed(payload)))
+        a, b = self.store.get_digest(first)['items']
+        self.assertNotEqual(a['source_item_id'], b['source_item_id'])
+        self.assertEqual([a,b], self.store.get_digest(again)['items'])
+        def write(entry, msg='m'):
+            return self.store.upsert_task(task_key=msg+entry['source_item_id'], summary=entry['summary'],
+                                          source_ids=[msg], source_item_id=entry['source_item_id'])
+        old = write(a)
+        self.store.delete_source_task(old)
+        m = promote(None, self.store, 'm', request_id='click-1')['task_id']
+        self.assertTrue(m and m != old)
+        self.assertEqual(['m'], self.store.task_source_ids(m))
+        self.assertEqual([], self.store.task_media_source_ids(m))
+        self.assertEqual(m, promote(None, self.store, 'm', request_id='click-1')['task_id'])
+        other = write(b)
+        self.assertGreater(other, 0)
+        self.assertEqual('交表和缴费', self.store.get_task(other)['source_text'])
+        self.assertEqual(0, write(a))
+        self.assertEqual(other, write(b))
+        self.assertGreater(write(a, 'same-text-new-event'), 0)
+        self.store.delete_source_task(m)
+        self.assertFalse(promote(None, self.store, 'm', request_id='click-1')['ok'])
+
+    def test_legacy_links_and_stale_inbox_marks_reopen_safely(self):
+        from noticehub.web.inbox import promote
+        for msg in ('linked', 'rule:m', 'stale'):
+            self.insert_msg(msg)
+        task = self.store.upsert_task(task_key='opaque-old-key', summary='通知', status='candidate')
+        rule = self.store.upsert_task(task_key='rule:r:rule:m', summary='通知', source='rule')
+        self.store.save_mark('linked', 'notice', task_id=task)
+        self.store.save_mark('stale', 'suspect')
+        with self.store._connect() as db:
+            db.execute('DELETE FROM task_sources')
+            db.execute("DELETE FROM meta WHERE key='task_sources_v1'")
+            db.execute("UPDATE inbox_marks SET task_id=99999 WHERE msg_id='stale'")
+        reopened = Store(self.store.path)
+        self.assertEqual(['linked'], reopened.task_source_ids(task))
+        self.assertFalse(reopened.task_source_identity_reliable(task))
+        self.assertEqual(['rule:m'], reopened.task_source_ids(rule))
+        self.assertTrue(reopened.task_source_identity_reliable(rule))
+        reopened.delete_source_task(task)
+        recreated = promote(None, reopened, 'linked')['task_id']
+        self.assertNotEqual(task, recreated)
+        self.assertEqual([], reopened.task_media_source_ids(recreated))
+        new = promote(None, reopened, 'stale')['task_id']
+        self.assertIsNotNone(reopened.get_task(new))
+        self.assertNotEqual(99999, new)
+
+    def test_capture_after_delete_does_not_admit_old_media(self):
+        cache = mock.Mock()
+        cache.capture_record.return_value = ['slot']
+        task = self.store.upsert_task(task_key='m', summary='A', source_ids=['m'])
+        self.assertEqual(['slot'], self.store.capture_source_media(cache, 'm', {'msg_id':'m'}))
+        cache.retain.assert_called_once_with(['m'])
+        self.store.delete_source_task(task)
+        cache.reset_mock()
+        self.assertEqual([], self.store.capture_source_media(cache, 'm', {'msg_id':'m'}))
+        cache.capture_record.assert_not_called()
+
+    def test_cleanup_survives_restart_and_skips_newly_shared_source(self):
+        original = self.store.upsert_task(task_key='task-a', summary='A', source_ids=['shared','only-a'])
+        self.store.delete_source_task(original)
+        cache = mock.Mock()
+        cache.release_if_unreferenced.side_effect = OSError('busy')
+        self.assertTrue(self.store.run_source_media_cleanup(cache, original))
+        reopened = Store(self.store.path)
+        new = reopened.upsert_task(task_key='task-b', summary='B', source_ids=['shared'], source_item_id='b')
+        cache.release_if_unreferenced.side_effect = None
+        self.assertFalse(reopened.run_source_media_cleanup(cache, original))
+        cache.release_if_unreferenced.assert_called_with(['only-a'])
+        cache.reset_mock()
+        self.assertFalse(reopened.delete_source_task(original)['cleanup_pending'])
+        self.assertFalse(reopened.run_source_media_cleanup(cache))
+        cache.release_if_unreferenced.assert_not_called()
+        reopened.delete_source_task(new)
+        self.assertFalse(reopened.run_source_media_cleanup(cache))
+        cache.release_if_unreferenced.assert_called_once_with(['shared'])
+
     def test_task_keeps_structured_details_and_full_source_text(self):
         source = "原文完整内容：刚转专业同学需要注意，其他同学也要注意。" + "附件细节" * 300
         self.insert_msg("m-structured", "结构化摘要：两类同学都要处理", source_text=source)

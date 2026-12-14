@@ -150,7 +150,14 @@ def sync_tasks(host: Any, digest: Digest) -> list[dict[str, Any]]:
     if digest.kind in {"morning", "evening"}:
         return []
     changed: list[dict[str, Any]] = []
-    for item in digest.items:
+    items = digest.items
+    # For split messages use the committed manifest, including after a competing first extraction.
+    if digest.id and any(item.get('msg_id') and not item.get('source_item_id') and
+                         sum(other.get('msg_id') == item['msg_id'] for other in items) > 1 for item in items):
+        stored = host.store.get_digest(digest.id)
+        if stored and any(e.get('source_item_id') for e in stored['items'] if isinstance(e, dict)):
+            items = [payload_to_item(e) for e in stored['items'] if isinstance(e, dict)]
+    for item in items:
         # 先合并事件再判门槛：否则「没有 deadline 的纯信息」在 is_task_eligible 就被筛掉了。
         event_level = host._merge_extracted_event(item)
         if not is_task_eligible(item, host.settings):
@@ -166,7 +173,12 @@ def sync_tasks(host: Any, digest: Digest) -> list[dict[str, Any]]:
         summary = str(item.get("summary") or message.text[:60])
         if "链路自测" in summary or "链路自测" in message.text:
             continue  # 自测消息不进待办
-        key = str(item.get("msg_id") or "")
+        msg_id = str(item.get('msg_id') or '')
+        source_ids = item.get('source_ids') or ([msg_id] if msg_id else [])
+        item_id = str(item.get('source_item_id') or 'message')
+        key = msg_id
+        if msg_id and item_id != 'message':
+            key = 'item:' + hashlib.sha256((str(len(msg_id)) + ':' + msg_id + item_id).encode()).hexdigest()
         if not key:
             raw = f"{summary}|{deadline}|{message.text[:200]}"
             key = "auto:" + hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
@@ -184,6 +196,8 @@ def sync_tasks(host: Any, digest: Digest) -> list[dict[str, Any]]:
             source = "image"
         task_id = host.store.upsert_task(
             task_key=key,
+            source_ids=source_ids,
+            source_item_id=item_id,
             summary=summary,
             audience=str(item.get("audience") or ""),
             condition=str(item.get("condition") or ""),

@@ -16,10 +16,14 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import contextlib
 import ctypes
 import hashlib
 import hmac
+import io
+import json
 import logging
 import os
 import re
@@ -34,6 +38,7 @@ import time
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional
+from xml.etree import ElementTree
 
 from noticehub.platform import ttl_cache
 from noticehub.receivers.dingtalk_receiver import _BCryptAES, _read_shared
@@ -751,7 +756,10 @@ def _probe_storage(roots: list[Path]) -> tuple[Optional[Path], list[str]]:
             if text in tried:
                 continue
             tried.append(text)
-            found = _storage_in(base)
+            try:
+                found = _storage_in(base)
+            except OSError:
+                continue
             if found is not None:
                 return found, tried
     return None, tried
@@ -1275,6 +1283,125 @@ def _name2id(connection: sqlite3.Connection) -> dict[int, str]:
     return mapping
 
 
+_ROW_MEDIA_TYPES = {3: "image", 47: "sticker"}
+_MEDIA_TAGS = {"img": "image", "image": "image", "emoji": "sticker", "sticker": "sticker",
+               "gif": "animation", "animation": "animation"}
+_INLINE_FORMATS = ("PNG", "JPEG", "GIF", "WEBP")
+_IMAGE_SIGNATURES = (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a", b"RIFF")
+_INLINE_LIMIT = 8 * 1024 * 1024
+
+
+def _inline_media(kind: str, *, blob: Optional[bytes] = None, encoded: Any = None) -> dict:
+    """Only supplied image data is eligible; never resolve a name, URL or file reference."""
+    missing = {"kind": kind, "status": "missing"}
+    if blob is None and isinstance(encoded, str) and len(encoded) <= 4 * ((_INLINE_LIMIT + 2) // 3):
+        try:
+            blob = base64.b64decode(encoded, validate=True)
+        except (ValueError, binascii.Error):
+            return missing
+    if not blob or len(blob) > _INLINE_LIMIT:
+        return missing
+    from PIL import Image
+    try:
+        with Image.open(io.BytesIO(blob), formats=_INLINE_FORMATS) as image:
+            fmt = image.format
+            image.verify()
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError, EOFError, struct.error):
+        return missing
+    return {"kind": "animation" if fmt == "GIF" else kind,
+            "base64": base64.b64encode(blob).decode("ascii")}
+
+
+def _envelope_blocks(value: Any, media_count: int) -> list[dict]:
+    """Keep only complete text/slot layouts. A bad index invalidates the whole layout."""
+    if not isinstance(value, list):
+        return []
+    blocks, seen = [], set()
+    for item in value:
+        if not isinstance(item, dict):
+            return []
+        if item.get("type") == "text" and isinstance(item.get("text"), str):
+            blocks.append({"type": "text", "text": item["text"]})
+        elif item.get("type") == "media":
+            pos = item.get("order")
+            if type(pos) is not int or not 0 <= pos < media_count or pos in seen:
+                return []
+            seen.add(pos)
+            blocks.append({"type": "media", "order": pos})
+        else:
+            return []
+    return blocks if len(seen) == media_count else []
+
+
+def _row_media_message(row_type: int, content: Any) -> Optional[tuple[str, list[dict], list[dict]]]:
+    """Return this row's text, media and witnessed layout; None leaves the text filter intact."""
+    default = _ROW_MEDIA_TYPES.get(row_type)
+    if default is None and row_type != MSG_TYPE_TEXT:
+        return None
+    if isinstance(content, bytes):
+        # A partial signature alone is not a message or even an opaque media identifier.
+        if not content or any(sig.startswith(content) for sig in _IMAGE_SIGNATURES):
+            return None
+        if content.startswith(_IMAGE_SIGNATURES):
+            item = _inline_media(default or "image", blob=content)
+            if default or "base64" in item:
+                return "", [item], []
+    if not isinstance(content, (bytes, str)):
+        return None
+    # Leave ordinary text (including JSON/XML examples) alone unless it has an explicit media envelope.
+    text = _as_text(content).strip()
+    text = re.sub(r"^[\w.@-]{1,200}:\r?\n(?=<|\{)", "", text, count=1)
+    media = []
+    blocks = []
+    caption = ""
+    if len(text) <= _INLINE_LIMIT * 2 and text.startswith("{") and '"source_media"' in text:
+        try:
+            envelope = json.loads(text)
+        except (ValueError, RecursionError):
+            envelope = {}
+        entries = envelope.get("source_media") if isinstance(envelope, dict) else None
+        if isinstance(entries, list):
+            for item in entries:
+                if isinstance(item, dict) and isinstance(item.get("kind"), str):
+                    kind = _MEDIA_TAGS.get(item["kind"])
+                    if kind:
+                        media.append(_inline_media(kind, encoded=item.get("base64")))
+            # If an input slot was dropped, its original ordinals cannot safely be reused.
+            if len(entries) == len(media):
+                blocks = _envelope_blocks(envelope.get("source_blocks"), len(media))
+            if isinstance(envelope.get("content"), str):
+                caption = envelope["content"].strip()
+    elif (len(text) <= _INLINE_LIMIT * 2 and text.startswith("<") and
+          "<!DOCTYPE" not in text and "<!ENTITY" not in text):
+        try:
+            root = ElementTree.fromstring(text)
+        except (ElementTree.ParseError, ValueError):
+            root = None
+        if root is not None:
+            # Direct children only: a quoted/forwarded message's media is not this row's media.
+            nodes = root if root.tag == "msg" else (root,)
+            if root.tag == "msg" and (root.text or "").strip():
+                blocks.append({"type": "text", "text": root.text})
+            for node in nodes:
+                kind = _MEDIA_TAGS.get(node.tag)
+                if kind:
+                    if node.get("type") == "gif" or node.get("mimetype") == "image/gif":
+                        kind = "animation"
+                    encoded = node.get("base64") or node.findtext("base64")
+                    blocks.append({"type": "media", "order": len(media)})
+                    media.append(_inline_media(kind, encoded=encoded))
+                elif node.tag in ("text", "caption") and not len(node) and (node.text or "").strip():
+                    blocks.append({"type": "text", "text": node.text})
+                if root.tag == "msg" and (node.tail or "").strip():
+                    blocks.append({"type": "text", "text": node.tail})
+    if media:
+        block_text = "".join(b["text"] for b in blocks if b["type"] == "text").strip()
+        return caption or block_text, media, blocks if block_text else []
+    if default and content:
+        return "", [{"kind": default, "status": "missing"}], []
+    return None
+
+
 def read_messages_from_db(
     db_bytes: bytes,
     groups: Iterable[str],
@@ -1283,8 +1410,9 @@ def read_messages_from_db(
     since_rowids: Optional[Mapping[str, int]] = None,
     rowid_updates: Optional[dict[str, int]] = None,
     progress: Optional[Callable[[str], None]] = None,
+    *, shard_name: Optional[str] = None,
 ) -> list[dict]:
-    """从一个已解密的消息分片库字节里读出白名单群的文本消息。
+    """从一个已解密的消息分片库字节里读出白名单群的文本及原消息自带的媒体。
 
     fail-closed：``groups`` 为空 → 空列表。
     """
@@ -1339,17 +1467,31 @@ def read_messages_from_db(
                         rowid_updates[group_id] = max(rowid_updates.get(group_id, 0), int(rowid))
                 else:
                     local_id, local_type, real_sender_id, create_time, content = row
-                if int(local_type or 0) != MSG_TYPE_TEXT:
-                    continue
                 ts = int(create_time or 0)
                 if has_rowid and not cursor and since_ts and ts < int(since_ts):
                     continue
-                text = parse_wechat_text(content)
-                if not text:
+                row_type = int(local_type or 0)
+                adapted = _row_media_message(row_type, content)
+                if adapted is not None:
+                    text, media, blocks = adapted
+                elif row_type == MSG_TYPE_TEXT:
+                    text, media, blocks = parse_wechat_text(content), [], []
+                    if not text:
+                        continue
+                else:
                     continue
+                msg_id = f"wechat:{group_id}:{local_id}"
+                if media and shard_name is not None:
+                    # Keep historical text IDs. Never bind new media to an ambiguous legacy ID.
+                    if _MESSAGE_DB_RE.fullmatch(shard_name) and type(local_id) is int:
+                        msg_id = f"wechat:{group_id}:{shard_name}:{local_id}"
+                    else:
+                        media, blocks = [], []
+                        if not text:
+                            continue
                 sender = senders.get(int(real_sender_id)) if real_sender_id is not None else None
                 records.append({
-                    "msg_id": f"wechat:{group_id}:{local_id}",
+                    "msg_id": msg_id,
                     "source": "wechat",
                     "event": "GROUP_MESSAGE_CREATE",
                     "group_id": group_id,
@@ -1357,6 +1499,8 @@ def read_messages_from_db(
                     "sender_id": sender or ("" if real_sender_id is None else str(real_sender_id)),
                     "ts": ts,
                     "content": text,
+                    **({"source_media": media} if media else {}),
+                    **({"source_blocks": blocks} if blocks else {}),
                 })
     records.sort(key=lambda record: (record["ts"], record["msg_id"]))
     return records
@@ -1424,7 +1568,7 @@ def fetch_messages(
             if failed_shards is not None:
                 failed_shards.append(db_path.name)
             continue
-        db_names = names if names is not None else _safe_group_names(storage, resolved, log)
+        db_names = names if names is not None else _safe_group_names(storage, None, log)
         try:
             blob = decrypt_database(db_path, None, resolved, progress=progress)
         except Exception as exc:
@@ -1435,13 +1579,14 @@ def fetch_messages(
         cursor_by_db = (since_rowids or {}).get(db_path.name, {})
         updates_by_db = rowid_updates.setdefault(db_path.name, {}) if rowid_updates is not None else None
         records.extend(read_messages_from_db(
-            blob, whitelist, db_names, since_ts, cursor_by_db, updates_by_db, progress
+            blob, whitelist, db_names, since_ts, cursor_by_db, updates_by_db, progress,
+            shard_name=db_path.name,
         ))
     records.sort(key=lambda record: (record["ts"], record["msg_id"]))
     return records
 
 
-def _safe_group_names(storage: Path, key: bytes, logger: Any) -> dict[str, str]:
+def _safe_group_names(storage: Path, key: Optional[bytes], logger: Any) -> dict[str, str]:
     try:
         return group_names(storage, key=key)
     except Exception as exc:  # group_names 自身已兜底，这里再保一层
@@ -1682,7 +1827,7 @@ class WeChatLocalReader:
         current_signatures = self._file_signatures(storage)
         if not current_signatures:
             raise RuntimeError("未找到微信消息数据库分片")
-        changed = [storage / name for name, signature in current_signatures.items()
+        changed = [storage / "message" / name for name, signature in current_signatures.items()
                    if self._signatures.get(name) != signature]
         removed = set(self._signatures) - set(current_signatures)
         for name in removed:
@@ -1696,13 +1841,8 @@ class WeChatLocalReader:
             if previous and (current[1] < previous[1] or current[2] != previous[2]):
                 self._rowids.pop(path.name, None)
                 self.logger.info("微信消息分片已重置，回退为时间范围扫描：%s", path.name)
-        if self._key is None:
-            self._set_scan_stage("首次扫描微信进程内存查找解密密钥")
-            self._key = resolve_key(storage, None, self.logger, progress=self._set_scan_stage)
-        if self._key is None:
-            raise RuntimeError("未能从微信本地进程取得数据库密钥")
         self._set_scan_stage("读取微信群名")
-        names = _safe_group_names(storage, self._key, self.logger)
+        names = _safe_group_names(storage, None, self.logger)
         rowid_updates: dict[str, dict[str, int]] = {}
         since_by_db = {path.name: self._rowids.get(path.name, {}) for path in changed}
         rowid_fallback = False
@@ -1716,7 +1856,7 @@ class WeChatLocalReader:
         self._set_scan_stage(f"解密微信消息分片（{len(changed)} 个有变化）")
         failed_shards: list[str] = []
         records = fetch_messages(
-            storage, self.groups, key=self._key, since_ts=self._since, logger=self.logger,
+            storage, self.groups, since_ts=self._since, logger=self.logger,
             db_paths=changed, since_rowids=since_by_db, rowid_updates=rowid_updates,
             progress=report_progress, names=names, failed_shards=failed_shards,
         )

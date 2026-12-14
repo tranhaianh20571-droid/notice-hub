@@ -1196,6 +1196,14 @@ class DigestService:
             files = 0
         if files:
             self.logger.info("清理 %d 个过期附件文件。", files)
+        try:
+            from noticehub.application.source_media import SourceMediaCache
+
+            cache = SourceMediaCache(self.settings.data_dir)
+            self.store.run_source_media_cleanup(cache)
+            cache.prune()
+        except (OSError, sqlite3.Error, ValueError):
+            self.logger.warning("原文图片暂未清理，将在下次维护时重试。")
 
     def _snapshot_path(self, stamp: dt.datetime) -> Path:
         return self.settings.data_dir / "snapshots" / ("digest-%s.sqlite3" % stamp.strftime("%Y%m%d"))

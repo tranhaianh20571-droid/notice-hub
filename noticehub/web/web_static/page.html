@@ -4498,10 +4498,11 @@ function renderInboxItem(item) {
   promote.type = 'button';
   promote.disabled = Boolean(item.task_id);
   promote.setAttribute('aria-label', item.task_id ? '已转成待办' : '将这条通知转成待办');
+  var promotionId = crypto.getRandomValues(new Uint32Array(4)).join('-');
   promote.onclick = function () {
     promote.disabled = true;
     promote.textContent = '正在创建…';
-    api('/api/inbox/promote', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({msg_id: item.msg_id, title: content})}).then(function (result) {
+    api('/api/inbox/promote', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({msg_id: item.msg_id, title: content, request_id: promotionId})}).then(function (result) {
       if (!result.ok || !result.task_id) throw new Error(result.error || '待办未创建');
       item.task_id = result.task_id;
       promote.textContent = '已转待办';
@@ -4628,11 +4629,12 @@ function renderEventPanel(item, events, content) {
     row.appendChild(facts);
     var add = el('button', 'btn tinted sm', '加进待办');
     add.type = 'button';
+    var actionRequestId = crypto.getRandomValues(new Uint32Array(4)).join('-');
     add.onclick = function () {
       add.disabled = true;
       add.textContent = '正在加…';
       var title = line;
-      var body = {msg_id: item.msg_id, title: title};
+      var body = {msg_id: item.msg_id, title: title, request_id: actionRequestId};
       if (event.when_start) body.due = event.when_start;
       api('/api/inbox/promote', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)}).then(function (result) {
         if (!result || !result.ok) throw new Error((result && result.error) || '待办没建成');

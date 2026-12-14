@@ -52,7 +52,17 @@ NapCat 是基于 NTQQ 的协议端。官方安装说明的顺序是"安装对应
 3. 在 WebUI 进入“QQ 登录”，选择 `QRCode`，用主号 QQ 扫码确认。官方文档确认扫码入口；手机端/控制台可看到刷新后的 WebUI token，首次进入通常需要修改 WebUI 密码：https://napcat.napneko.icu/config/basic.html
 4. 登录成功后进入“网络配置”，创建客户端并勾选“保存时启用”。
 
-### 必须使用独立 QQ 资料目录
+### 本机桌面 Framework 接入（2026-11-17）
+
+需要边使用电脑版 QQ 边监听时，本机改用 Framework v4.18.42 留档包自带的 `napimain.exe`、`napiloader.dll` 与 `nativeLoader.cjs`。它在日常 QQ 同一会话内提供 OneBot，不额外登录一份 Shell QQ；本机 QQ 9.9.36-53644 已验证界面正常且登录接口成功。该结果不代表所有 QQ 版本都兼容。
+
+- 新桌面入口为 `QQ + notice-hub`，调用安装目录的 `Start-Desktop-QQ.ps1`。重复启动复用已有且已加载 Framework 的 QQ；普通 QQ 已运行却未加载插件时提示先退出，不强行关闭或另开会话。识别主进程按 `--type` 参数区分子进程，避免父进程编号复用造成误判。
+- Framework 的 HTTP 服务端监听 `127.0.0.1:3001`，HTTP 客户端向 `127.0.0.1:8765/onebot/event` 上报；两者使用安装配置中的令牌，不能公开这些配置文件。
+- 旧 Shell 引擎移至安装目录 `disabled-shell-backup-20261117` 保留。此模式不要点网页“开始托管/重启引擎”拉起 Shell，不要同时恢复旧引擎。
+- 本机未修改 QQ 原始入口文件，也未安装 LiteLoader 或旧 `dbghelp.dll` 补丁；备份在 `desktop-qq-backup-20261117`。退出 QQ 后实时监听停止；QQ 更新后需重新验证加载器与接口。
+- 验收包括直接调用登录接口、父进程编号复用的回归探针、双主进程识别及两轮重复启动。同一 QQ 主进程保持不变才算复用成功。QQ 群订阅仍需用户选择。
+
+### 必须使用独立 QQ 资料目录（Shell 模式）
 
 NapCat 必须使用独立的 QQ 资料目录启动，否则可能抢用你日常 QQ 的登录态。启动 NapCat 时给启动参数加上 `--user-data-dir=<一个空目录>`，例如 `--user-data-dir=F:\NapCatData\qq-notice-hub`；该目录应专门给 NapCat 使用，不要指向日常 QQ 的资料目录。
 

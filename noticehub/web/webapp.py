@@ -3640,8 +3640,24 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
     # GET /api/tasks
     def _route_get_api_tasks(self, path: str) -> None:  # noqa: N802 - 路由处理
         settings = self.server.settings  # type: ignore[attr-defined]
-        self._json(200, list_task_board(self.store, settings, now=now_local()))
-        return
+        board = list_task_board(self.store, settings, now=now_local())
+        from noticehub.application.task_source_view import enrich_board
+
+        enrich_board(board, self.store, settings.data_dir)
+        self._json(200, board)
+
+    def _task_media_response(self, task_id: int, media_id: str) -> None:
+        from noticehub.application.task_source_view import read_media
+
+        try:
+            item = read_media(self.store, self.server.settings.data_dir, task_id, media_id)
+        except (ValueError, OSError, sqlite3.Error):
+            item = None
+        if item is None:
+            self._json(404, {"ok": False, "error": "图片不存在或已不可用"})
+            return
+        mime, data = item
+        self._reply(200, data, mime, "private, no-store", [("X-Content-Type-Options", "nosniff")])
 
     # GET /api/notices
     def _route_get_api_notices(self, path: str) -> None:  # noqa: N802 - 路由处理
@@ -3726,6 +3742,10 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
                 self._html(UNAUTHORIZED_HTML, status=401)
                 return
             self._json(401, {"ok": False, "error": "invalid token"})
+            return
+        media_route = re.fullmatch(r"/api/tasks/([1-9][0-9]{0,17})/media/([0-9a-f]{64})", path)
+        if media_route:
+            self._task_media_response(int(media_route[1]), media_route[2])
             return
         if entry is not None:
             getattr(self, entry[0])(path)
@@ -4331,11 +4351,15 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
             self._json(503, {"ok": False, "task_id": None, "error": "通知判定模块暂不可用"}); return
         try:
             settings = self.server.settings  # type: ignore[attr-defined]
+            request_id = payload.get('request_id', '')
+            if not isinstance(request_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{0,80}', request_id):
+                raise ValueError('请求编号无效')
+            extra = {'request_id': request_id} if request_id else {}
             result = promote_inbox_item(
                 payload.get("msg_id"),
                 payload.get("title"),
                 payload.get("due"),
-                promote=lambda msg_id, title, due: inbox.promote(settings, self.store, msg_id, title=title, due=due),  # type: ignore[attr-defined]
+                promote=lambda msg_id, title, due: inbox.promote(settings, self.store, msg_id, title=title, due=due, **extra),
             )
         except ValueError as error:
             self._json(400, {"ok": False, "error": str(error)}); return
@@ -4665,6 +4689,23 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
 
     # POST /api/tasks/<id>（前缀模式：任务详情上的 confirm/dismiss/done/snooze/correct）
     def _route_post_tasks(self, path: str) -> None:  # noqa: N802 - 路由处理
+        deletion = re.fullmatch(r"/api/tasks/([1-9][0-9]{0,17})/delete-source", path)
+        if deletion:
+            payload = self._read_payload()
+            if payload is None:
+                return
+            if payload != {}:
+                self._json(400, {"ok": False, "error": "删除待办不接受额外参数"})
+                return
+            from noticehub.application.task_source_view import delete_task
+
+            try:
+                result = delete_task(self.store, self.server.settings.data_dir, int(deletion[1]))
+            except (OSError, ValueError, sqlite3.Error):
+                self._json(503, {"ok": False, "error": "无法确认删除结果，请刷新待办列表"})
+                return
+            self._json(200 if result['ok'] else 404, result)
+            return
         try:
             task_id = int(path.rsplit("/", 1)[-1])
         except ValueError:

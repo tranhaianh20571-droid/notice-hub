@@ -61,9 +61,82 @@ def derive_key_v3(uid: str, salt: bytes) -> bytes:
     return hashlib.md5(derived).hexdigest()[:16].encode("ascii")
 
 
+def _json_dict(value: Any) -> dict[str, Any] | None:
+    if isinstance(value, dict):
+        return value
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = json.loads(value)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _rich_payload_text(payload: Any) -> str:
+    """拼回 payloadV2 里 markdown 文本块的完整正文（desc 只截前 100 多字）。"""
+    data = _json_dict(payload)
+    if not data:
+        return ""
+    chunks: list[str] = []
+    for content in data.get("contents") or []:
+        if not isinstance(content, dict):
+            continue
+        text = content.get("text")
+        if not isinstance(text, dict):
+            continue
+        for item in text.get("items") or []:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("type") or "") == "newLine":
+                chunks.append("\n")
+                continue
+            payload_data = item.get("data")
+            if isinstance(payload_data, dict) and isinstance(payload_data.get("text"), str):
+                chunks.append(payload_data["text"])
+    return "".join(chunks).strip()
+
+
+def _rich_attachment_text(extension: dict[str, Any]) -> str:
+    text = _rich_payload_text(extension.get("payloadV2"))
+    if text:
+        return text
+    for key in ("desc", "biz_custom_title", "replyContent"):
+        value = extension.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _rich_card_text(data: dict[str, Any]) -> str:
+    """富文本卡片（contentType=3100）的正文在 attachments[].extension 里。
+
+    3100 是图文通知本体；1200 是附在后面的链接卡片，只在没有 3100 正文时兜底，
+    避免把“腾讯文档-在线表格”这类卡片标题当成通知正文。
+    """
+    rich: list[str] = []
+    links: list[str] = []
+    for attachment in data.get("attachments") or []:
+        if not isinstance(attachment, dict):
+            continue
+        extension = _json_dict(attachment.get("extension"))
+        if not extension:
+            continue
+        text = _rich_attachment_text(extension)
+        if not text:
+            continue
+        (links if str(attachment.get("type")) == "1200" else rich).append(text)
+    unique: list[str] = []
+    for text in rich or links:
+        if text not in unique:
+            unique.append(text)
+    return "\n\n".join(unique).strip()
+
+
 def parse_dingtalk_content(content: Any, content_type: Any = 1) -> str:
-    """Return plain-text body for text messages; M1 intentionally skips rich cards."""
-    if str(content_type) != "1":
+    """Return the readable body for plain text and rich-card messages."""
+    kind = str(content_type)
+    if kind not in {"1", "3100"}:
         return ""
     try:
         data = json.loads(str(content or ""))
@@ -71,7 +144,37 @@ def parse_dingtalk_content(content: Any, content_type: Any = 1) -> str:
         return ""
     if not isinstance(data, dict):
         return ""
-    return str(data.get("text") or "").strip()
+    if kind == "1":
+        return str(data.get("text") or "").strip()
+    return _rich_card_text(data)
+
+
+def _message_from_plain_row(row, conversations, media_groups):
+    """Translate an already supplied row; accept media-only rows only for admitted groups."""
+    cid, mid = str(row['cid'] or ''), str(row['mid'] or '')
+    if not cid or not mid:
+        return None
+    content, kind = row['content'], str(row['contentType'])
+    text = parse_dingtalk_content(content, kind)
+    extras = {}
+    if cid in media_groups and kind in ('2', '3100'):
+        from noticehub.receivers.media_intake import dingtalk_media
+        from noticehub.application.source_blocks import dingtalk_source_blocks
+        media = dingtalk_media(content, kind)
+        if media:
+            extras['source_media'] = media
+        blocks = ([{'type': 'media', 'order': 0}] if media else []) if kind == '2' else dingtalk_source_blocks(content, kind)
+        if blocks:
+            extras['source_blocks'] = blocks
+    if not text and not extras.get('source_media'):
+        return None
+    return {
+        'msg_id': f'dingtalk:{cid}:{mid}', 'source': 'dingtalk', 'event': 'GROUP_MESSAGE_CREATE',
+        'group_id': cid, 'group_name': conversations.get(cid) or cid,
+        'sender_id': str(row['senderId'] or ''), 'sender_name': str(row['senderId'] or ''),
+        'ts': iso(dt.datetime.fromtimestamp(int(row['createdAt'] or 0) / 1000, tz=dt.timezone.utc)),
+        'received_at': now_local(), 'content': text, **extras,
+    }
 
 
 def wal_generation(data: bytes) -> tuple[tuple[int, int], list[tuple[int, int, bytes]]]:
@@ -258,6 +361,39 @@ def _read_shared(path: Path) -> bytes:
     return b"".join(chunks)
 
 
+def _redirect_roots(default_root: Path) -> list[Path]:
+    """Read DingTalk's data-redirection pointer.
+
+    DingTalk can move its profile outside %APPDATA%\\DingTalk and leaves a small
+    ``redirectAppData.dat`` at the default location pointing at the new root.
+    The reader must follow it or it reports "database not found" on machines
+    whose data lives on another drive.
+    """
+    pointer = default_root / "redirectAppData.dat"
+    roots: list[Path] = []
+    try:
+        raw = pointer.read_bytes()
+    except OSError:
+        return roots
+    # The pointer is a short path string, sometimes NUL-padded or UTF-8/UTF-16.
+    for encoding in ("utf-8", "utf-16"):
+        try:
+            text = raw.decode(encoding)
+        except (UnicodeDecodeError, UnicodeError):
+            continue
+        text = text.strip("\x00 \r\n\t")
+        if not text:
+            continue
+        try:
+            candidate = Path(text)
+        except (OSError, ValueError):
+            continue
+        if candidate.is_absolute() and candidate.is_dir():
+            roots.append(candidate)
+            break
+    return roots
+
+
 class DingTalkLocalReader:
     """Read a user's allowlisted DingTalk text messages from a local read-only snapshot."""
 
@@ -406,13 +542,22 @@ class DingTalkLocalReader:
             self._salt = None
 
     def _locate_db_dir(self) -> Path | None:
-        root = Path(os.environ.get("APPDATA", "")) / "DingTalk"
-        if not root.is_dir():
-            return None
-        for candidate in root.glob("*_v3"):
-            if (candidate / "DBFiles" / "dingtalk.db").is_file() and (candidate / "user_config").is_file():
-                self._db_dir = candidate
-                return candidate
+        roots: list[Path] = []
+        appdata = os.environ.get("APPDATA", "")
+        default_root = Path(appdata) / "DingTalk" if appdata else None
+        if default_root is not None:
+            roots.append(default_root)
+            roots.extend(_redirect_roots(default_root))
+        seen: set[str] = set()
+        for root in roots:
+            key = os.path.normcase(str(root))
+            if key in seen or not root.is_dir():
+                continue
+            seen.add(key)
+            for candidate in root.glob("*_v3"):
+                if (candidate / "DBFiles" / "dingtalk.db").is_file() and (candidate / "user_config").is_file():
+                    self._db_dir = candidate
+                    return candidate
         return None
 
     def _read_salt(self, db_dir: Path) -> bytes:
@@ -620,24 +765,10 @@ class DingTalkLocalReader:
                     for row in rows:
                         created = int(row["createdAt"] or 0)
                         names[str(row["cid"])] = conversations.get(str(row["cid"]), "")
-                        text = parse_dingtalk_content(row["content"], row["contentType"])
-                        if not text:
+                        record = _message_from_plain_row(row, conversations, self.settings.dingtalk_group_whitelist)
+                        if record is None:
                             continue
-                        cid, mid = str(row["cid"] or ""), str(row["mid"] or "")
-                        if not cid or not mid:
-                            continue
-                        records.append({
-                            "msg_id": f"dingtalk:{cid}:{mid}",
-                            "source": "dingtalk",
-                            "event": "GROUP_MESSAGE_CREATE",
-                            "group_id": cid,
-                            "group_name": conversations.get(cid) or cid,
-                            "sender_id": str(row["senderId"] or ""),
-                            "sender_name": str(row["senderId"] or ""),
-                            "ts": iso(dt.datetime.fromtimestamp(created / 1000, tz=dt.timezone.utc)),
-                            "received_at": now_local(),
-                            "content": text,
-                        })
+                        records.append(record)
                         max_created = max(max_created, created)
             finally:
                 connection.close()

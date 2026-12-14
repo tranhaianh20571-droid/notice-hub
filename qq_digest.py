@@ -801,6 +801,11 @@ def dedupe_items(items: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
                 item.setdefault("duplicate_groups", [group])
             merged.append(item)
             continue
+        if item.get('msg_id'):
+            ids = hits.setdefault('source_ids', [hits['msg_id']] if hits.get('msg_id') else [])
+            for msg_id in item.get('source_ids') or [item['msg_id']]:
+                if msg_id not in ids:
+                    ids.append(msg_id)
         names = list(hits.get("duplicate_groups") or [])
         for value in (group, str(item.get("group_name") or item.get("group") or "")):
             if value and value not in names:
@@ -1349,6 +1354,8 @@ def build_llm_prompt(items: Sequence[Mapping[str, Any]]) -> str:
     """把待精炼条目拼成提示词：只让它改写文案、判类别、纠截止时间。"""
     lines = [
         "你是校园群通知整理助手。下面是群里若干条消息的本地粗分析结果。",
+        f"今天是 {dt.datetime.now():%Y-%m-%d}。原文没写年份时，按最近一次还没过去的日期算；"
+        "算出来已经过去的，顺延到下一年。",
         "请为每条输出：summary（30 字以内，说清谁要做什么）、action（要执行的动作，没有就空串）、"
         "category（urgent/action/academic/info）、deadline（YYYY-MM-DD HH:MM，没有就空串）。",
         "summary 用词严谨、书面语，不要口语和网络用语，不用感叹号；沿用群里的称呼，尽量用原话里的事实，"
@@ -1408,8 +1415,20 @@ def _merge_refined(items: Sequence[Mapping[str, Any]], refined: Any) -> list[dic
             if isinstance(raw_deadline, str) and raw_deadline.strip():
                 stamp = parse_timestamp(raw_deadline)
                 if stamp is not None:
-                    updated["deadline"] = stamp
-                    updated["deadline_dt"] = stamp
+                    message = item.get("message")
+                    reference = getattr(message, "timestamp", None)
+                    local = item.get("deadline_dt")
+                    # 模型常把“11月19号”算成训练数据里的年份。它给出的时间比消息还早、
+                    # 而本地规则算出的是将来时间时，以本地为准，避免刚建的任务就显示逾期。
+                    past_override = (
+                        isinstance(reference, dt.datetime)
+                        and stamp < reference
+                        and isinstance(local, dt.datetime)
+                        and local >= reference
+                    )
+                    if not past_override:
+                        updated["deadline"] = stamp
+                        updated["deadline_dt"] = stamp
         merged.append(updated)
     return merged
 

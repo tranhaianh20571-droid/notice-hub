@@ -217,6 +217,8 @@ class Digest:
                     "sender": str(getattr(message, "sender", "") or ""),
                     "text": text,
                     "msg_id": str(item.get("msg_id") or ""),
+                    "source_ids": list(item.get('source_ids') or ([item['msg_id']] if item.get('msg_id') else [])),
+                    "source_item_id": str(item.get('source_item_id') or ''),
                 }
             )
         return result

@@ -27,7 +27,7 @@ from noticehub.ingest.summarizer import format_push_text, format_push_texts, htm
 from noticehub.ingest.summarizer import PUSH_TEXT_LIMIT, preview_text, push_summary, urgent_analyses  # noqa: E402
 from noticehub.platform.timeutil import iso  # noqa: E402
 from qq_digest import Message, analyze_message, extract_deadline, parse_timestamp  # noqa: E402
-from qq_digest import build_llm_prompt, clean_text, local_action, local_summary  # noqa: E402
+from qq_digest import build_llm_prompt, clean_text, local_action, local_summary, _merge_refined  # noqa: E402
 
 NOW = dt.datetime(2026, 9, 28, 18, 0, 0)
 GROUP = "学院通知群"
@@ -304,6 +304,7 @@ class SummarizerTest(unittest.TestCase):
         digest = build_digest(self.settings, same_twice, now=NOW)
         self.assertEqual(len(digest.items), 1)
         self.assertEqual(digest.message_count, 2)
+        self.assertEqual(['m1', 'm2'], payload_to_item(digest.payload()[0])['source_ids'])
 
     def test_real_notice_deadlines_keep_time_of_day(self) -> None:
         records = [
@@ -714,6 +715,35 @@ class LlmPromptToneTest(unittest.TestCase):
         self.assertIn("[2] 发送者：班长", self.prompt)
         self.assertLess(self.prompt.index("[1] 发送者："), self.prompt.index("[2] 发送者："))
         self.assertIn("原文：请各班长今晚18:00前提交材料", self.prompt)
+
+    def test_prompt_includes_todays_date_for_year_inference(self) -> None:
+        self.assertIn("今天是", self.prompt)
+        self.assertIn("顺延到下一年", self.prompt)
+
+
+class LlmDeadlineGuardTest(unittest.TestCase):
+    """模型把没写年份的月日算成过去时，本地算出的将来时间不能被覆盖。"""
+
+    def test_past_model_deadline_keeps_future_local_deadline(self) -> None:
+        message = Message(timestamp=NOW, sender="辅导员", text="填写截止时间11月19号12:00")
+        local = dt.datetime(2026, 11, 19, 12, 0)
+        item = {"message": message, "deadline": local, "deadline_dt": local}
+        merged = _merge_refined([item], {"items": [{"summary": "补充信息", "deadline": "2025-11-19 12:00"}]})
+        self.assertEqual(merged[0]["deadline_dt"], local)
+
+    def test_future_model_deadline_still_wins(self) -> None:
+        message = Message(timestamp=NOW, sender="辅导员", text="请于11月30日前提交")
+        local = dt.datetime(2026, 11, 25, 12, 0)
+        item = {"message": message, "deadline": local, "deadline_dt": local}
+        merged = _merge_refined([item], {"items": [{"deadline": "2026-11-30 12:00"}]})
+        self.assertEqual(merged[0]["deadline_dt"], dt.datetime(2026, 11, 30, 12, 0))
+
+    def test_past_model_deadline_kept_when_local_is_also_past(self) -> None:
+        message = Message(timestamp=NOW, sender="辅导员", text="昨天已经截止")
+        local = dt.datetime(2026, 9, 27, 12, 0)
+        item = {"message": message, "deadline": local, "deadline_dt": local}
+        merged = _merge_refined([item], {"items": [{"deadline": "2026-09-26 12:00"}]})
+        self.assertEqual(merged[0]["deadline_dt"], dt.datetime(2026, 9, 26, 12, 0))
 
 
 if __name__ == "__main__":

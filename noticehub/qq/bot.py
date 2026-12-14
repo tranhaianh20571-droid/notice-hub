@@ -102,6 +102,11 @@ class LiveBotClient(botpy.Client):
 
     def _emit(self, message: Any, event: str) -> None:
         record = self._record(message, event)
+        if record['msg_id'] and record['group_id']:
+            from noticehub.receivers.media_intake import qqbot_media
+            media = qqbot_media(getattr(message, 'attachments', None))
+            if media:
+                record['source_media'] = media
         try:
             self._on_message(record)
         except Exception:  # noqa: BLE001 - 回调出错不许断线

@@ -80,9 +80,12 @@
 | `NOTICEHUB_NAPCAT_API_URL` | `http://127.0.0.1:3001` | NapCat HTTP API，补采历史消息用 |
 | `NOTICEHUB_NAPCAT_API_TOKEN` | 空 | 留空自动复用 OneBot token |
 | `NOTICEHUB_NAPCAT_QR_PATH` | 空 | 二维码文件路径，留空用 `<数据目录>/qrcode.png` |
+| `NOTICEHUB_NAPCAT_DIR` | 空 | NapCat 引擎目录，包含 `config/`、`NapCatWinBootMain.exe` 和 `NapCatWinBootHook.dll`；目录发现时优先检查 |
 | `NOTICEHUB_HTTP_TIMEOUT` | `15` | 调 NapCat 的超时秒数 |
 | `NOTICEHUB_CATCHUP_ENABLED` | `1` | 断点补采 |
 | `NOTICEHUB_CATCHUP_HOURS` / `_COUNT` / `_INTERVAL_MINUTES` | `24` / `50` / `30` | 补多久、每次拉多少、隔多久拉一次 |
+
+目录发现先检查 `NOTICEHUB_NAPCAT_DIR`，再检查 `NOTICEHUB_DATA_DIR/napcat`，之后检查常见安装位置、QQ 所在目录及其上一级、QQ 的 `resources/shells`。这些位置下的 `NapCat*/versions/*/resources/app/napcat` 版本化布局仍受支持；不会递归扫描整盘，即使 QQ 位于 `D:\QQ.exe`。非标准的深层安装目录请显式设置 `NOTICEHUB_NAPCAT_DIR`，手改后重启服务。
 
 ## 数据、附件、网页
 
